@@ -172,10 +172,21 @@ impl Float {
 
         // Check for NaN/Inf
         if biased_exp == mask(sem.get_exponent_len()) as i64 {
-            if mantissa == 0 {
-                return Self::inf(sem, sign);
+            if sem.has_infinity {
+                // Standard IEEE 754: all-ones exp with mantissa=0 is
+                // infinity, non-zero mantissa is NaN.
+                if mantissa == 0 {
+                    return Self::inf(sem, sign);
+                }
+                return Self::nan(sem, sign);
+            } else {
+                // No-infinity format (e.g. OFP8 E4M3): all-ones exp is a
+                // valid normal exponent. Only all-ones mantissa is NaN.
+                if mantissa == mask(sem.get_mantissa_len()) as u64 {
+                    return Self::nan(sem, sign);
+                }
+                // Fall through to normal number decoding.
             }
-            return Self::nan(sem, sign);
         }
 
         let mut exp = biased_exp - sem.get_bias();
@@ -194,6 +205,10 @@ impl Float {
 
     /// Cast to another float using the non-default rounding mode `rm`.
     pub fn cast_with_rm(&self, to: Semantics, rm: RoundingMode) -> Float {
+        // If casting infinity to a format without infinity, produce NaN.
+        if self.is_inf() && !to.has_infinity {
+            return Float::nan(to, self.get_sign());
+        }
         let mut loss = LossFraction::ExactlyZero;
         let exp_delta =
             self.get_mantissa_len() as i64 - to.get_mantissa_len() as i64;
@@ -231,11 +246,20 @@ impl Float {
         let mut exp: u64;
         match self.get_category() {
             Category::Infinity => {
+                debug_assert!(self.get_semantics().has_infinity,
+                    "Infinity cannot be represented in no-inf format");
                 mantissa = 0;
                 exp = mask(self.get_exponent_len()) as u64;
             }
             Category::NaN => {
-                mantissa = 1 << (self.get_mantissa_len() - 1);
+                if self.get_semantics().has_infinity {
+                    // Standard IEEE 754: quiet NaN with MSB of mantissa set.
+                    mantissa = 1 << (self.get_mantissa_len() - 1);
+                } else {
+                    // No-infinity format: NaN = all-ones exponent AND
+                    // all-ones mantissa.
+                    mantissa = mask(self.get_mantissa_len()) as u64;
+                }
                 exp = mask(self.get_exponent_len()) as u64;
             }
             Category::Zero => {
@@ -612,4 +636,97 @@ fn test_cast_sizes() {
         assert_eq!(wide.as_f64(), narrow.as_f64());
         assert_eq!(wide.to_i64(), 50);
     }
+}
+
+#[test]
+fn test_e4m3_max_finite() {
+    use super::float::OFP8_E4M3;
+    // 0.1111.110 = max finite E4M3 value = 448.0
+    let max = Float::from_bits(OFP8_E4M3, 0x7E);
+    assert!(!max.is_nan());
+    assert!(!max.is_inf());
+    assert_eq!(max.as_f64(), 448.0);
+}
+
+#[test]
+fn test_e4m3_256() {
+    use super::float::OFP8_E4M3;
+    // 0.1111.000 = 256.0 (normal, NOT infinity)
+    let val = Float::from_bits(OFP8_E4M3, 0x78);
+    assert!(!val.is_inf());
+    assert!(!val.is_nan());
+    assert_eq!(val.as_f64(), 256.0);
+}
+
+#[test]
+fn test_e4m3_nan() {
+    use super::float::OFP8_E4M3;
+    // 0.1111.111 = NaN
+    let nan = Float::from_bits(OFP8_E4M3, 0x7F);
+    assert!(nan.is_nan());
+    // 1.1111.111 = -NaN
+    let neg_nan = Float::from_bits(OFP8_E4M3, 0xFF);
+    assert!(neg_nan.is_nan());
+}
+
+#[test]
+fn test_e4m3_not_nan() {
+    use super::float::OFP8_E4M3;
+    // Values with all-ones exponent but non-all-ones mantissa are normal.
+    for m in 0u64..7 {
+        let bits = 0x78 | m; // 0.1111.mmm
+        let val = Float::from_bits(OFP8_E4M3, bits);
+        assert!(!val.is_nan(), "bits=0x{:02x} should not be NaN", bits);
+        assert!(!val.is_inf(), "bits=0x{:02x} should not be inf", bits);
+    }
+}
+
+#[test]
+fn test_e4m3_overflow_to_nan() {
+    use super::float::OFP8_E4M3;
+    // 500 > 448 (max finite) → NaN under RNE
+    let big = Float::from_f64(500.0);
+    let e4m3 = big.cast_with_rm(OFP8_E4M3, RoundingMode::NearestTiesToEven);
+    assert!(e4m3.is_nan());
+}
+
+#[test]
+fn test_e4m3_inf_to_nan() {
+    use super::float::{FP32, OFP8_E4M3};
+    let inf = Float::inf(FP32, false);
+    let e4m3 = inf.cast_with_rm(OFP8_E4M3, RoundingMode::NearestTiesToEven);
+    assert!(e4m3.is_nan());
+}
+
+#[test]
+fn test_e4m3_encode_roundtrip() {
+    use super::float::OFP8_E4M3;
+    // All 254 non-NaN bit patterns should round-trip correctly.
+    for bits in 0u64..=0xFE {
+        if bits == 0x7F || bits == 0xFF {
+            continue; // NaN patterns
+        }
+        let f = Float::from_bits(OFP8_E4M3, bits);
+        let val = f.as_f64();
+        let re_encoded = Float::from_f64(val)
+            .cast_with_rm(OFP8_E4M3, RoundingMode::NearestTiesToEven);
+        assert_eq!(
+            re_encoded.as_native_float(),
+            bits,
+            "roundtrip failed for bits=0x{:02x} val={}",
+            bits,
+            val
+        );
+    }
+}
+
+#[test]
+fn test_e5m2_standard() {
+    use super::float::OFP8_E5M2;
+    // E5M2 follows standard IEEE 754. All-ones exp + mantissa=0 = inf.
+    let inf = Float::from_bits(OFP8_E5M2, 0x7C); // 0.11111.00
+    assert!(inf.is_inf());
+    // All-ones exp + non-zero mantissa = NaN.
+    let nan = Float::from_bits(OFP8_E5M2, 0x7F); // 0.11111.11
+    assert!(nan.is_nan());
 }
