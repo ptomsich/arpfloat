@@ -847,33 +847,46 @@ impl Float {
         c: &Self,
         rm: RoundingMode,
     ) -> Self {
+        Self::fused_mul_add_with_status(a, b, c, rm).0
+    }
+
+    /// Compute a*b + c with the rounding mode `rm`, returning the result
+    /// and IEEE 754 exception status flags.
+    pub fn fused_mul_add_with_status(
+        a: &Self,
+        b: &Self,
+        c: &Self,
+        rm: RoundingMode,
+    ) -> (Self, Status) {
         if a.is_normal() && b.is_normal() && c.is_normal() {
             let (mut res, loss) = Self::fused_mul_add_normals(a, b, c);
-            let _ = res.normalize(rm, loss); // Finally, round the result.
-            res
+            let status = res.normalize(rm, loss);
+            (res, status)
         } else {
-            // Perform two operations. First, handle non-normal values.
+            // Handle non-normal values.
 
-            // NaN anything = NaN
+            // NaN anything = NaN (propagation, no flags)
             if a.is_nan() || b.is_nan() || c.is_nan() {
-                return Self::nan(a.get_semantics(), a.get_sign());
+                return (Self::nan(a.get_semantics(), a.get_sign()), Status::default());
             }
-            // (infinity * 0) + c = NaN
+            // (infinity * 0) + c = NaN (invalid operation)
             if (a.is_inf() && b.is_zero()) || (a.is_zero() && b.is_inf()) {
-                return Self::nan(a.get_semantics(), a.get_sign());
+                return (Self::nan(a.get_semantics(), a.get_sign()),
+                        Status { invalid: true, ..Default::default() });
             }
             // (normal * normal) + infinity = infinity
             if a.is_normal() && b.is_normal() && c.is_inf() {
-                return c.clone();
+                return (c.clone(), Status::default());
             }
             // (normal * 0) + c = c
             if a.is_zero() || b.is_zero() {
-                return c.clone();
+                return (c.clone(), Status::default());
             }
 
-            // Multiply (with rounding), and add (with rounding).
-            let ab = Self::mul_with_rm(a, b, rm);
-            Self::add_with_rm(&ab, c, rm)
+            // Fallback: multiply (with rounding), then add (with rounding).
+            let (ab, mul_st) = Self::mul_with_status(a, b, rm);
+            let (res, add_st) = Self::add_with_status(&ab, c, rm);
+            (res, mul_st | add_st)
         }
     }
 
@@ -1099,3 +1112,4 @@ fn test_status_wrapper_equivalence() {
     assert_eq!(a.cast_with_rm(FP64, rm).as_f64(),
                a.cast_with_status(FP64, rm).0.as_f64());
 }
+
