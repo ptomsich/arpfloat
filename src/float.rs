@@ -87,6 +87,10 @@ pub struct Semantics {
     pub precision: usize,
     /// The rounding mode used when performing operations on this type.
     pub mode: RoundingMode,
+    /// Whether the format has infinity (standard IEEE 754). When false,
+    /// the all-ones exponent is a valid normal exponent and only the
+    /// single pattern with all-ones exponent AND all-ones mantissa is NaN.
+    pub has_infinity: bool,
 }
 
 impl Semantics {
@@ -99,6 +103,22 @@ impl Semantics {
             exponent,
             precision,
             mode,
+            has_infinity: true,
+        }
+    }
+    /// Create a new float semantics without infinity support.
+    /// The all-ones exponent is a valid normal exponent; only the single
+    /// pattern with all-ones exponent AND all-ones mantissa is NaN.
+    pub const fn new_no_inf(
+        exponent: usize,
+        precision: usize,
+        mode: RoundingMode,
+    ) -> Self {
+        Semantics {
+            exponent,
+            precision,
+            mode,
+            has_infinity: false,
         }
     }
     /// Returns the precision in bits.
@@ -123,13 +143,13 @@ impl Semantics {
     /// Create a new float semantics with increased precision with 'add'
     /// additional digits.
     pub fn increase_precision(&self, more: usize) -> Semantics {
-        Semantics::new(self.exponent, self.precision + more, self.mode)
+        Semantics { precision: self.precision + more, ..*self }
     }
     /// Create a new float semantics with increased precision with 'add'
     /// additional digits, plus ceil(log2) of the number.
     pub fn grow_log(&self, more: usize) -> Semantics {
         let log2 = self.log_precision();
-        Semantics::new(self.exponent, self.precision + more + log2, self.mode)
+        Semantics { precision: self.precision + more + log2, ..*self }
     }
 
     /// Return a log2 approximation for the precision value.
@@ -141,11 +161,11 @@ impl Semantics {
     /// Create a new float semantics with increased exponent with 'more'
     /// additional digits.
     pub fn increase_exponent(&self, more: usize) -> Semantics {
-        Semantics::new(self.exponent + more, self.precision, self.mode)
+        Semantics { exponent: self.exponent + more, ..*self }
     }
     /// Create a new float semantics with a different rounding mode 'mode'.
     pub fn with_rm(&self, rm: RoundingMode) -> Semantics {
-        Semantics::new(self.exponent, self.precision, rm)
+        Semantics { mode: rm, ..*self }
     }
 
     /// Returns the exponent bias for the number, as a positive number.
@@ -157,8 +177,14 @@ impl Semantics {
     /// Returns the upper and lower bounds of the exponent.
     pub fn get_exp_bounds(&self) -> (i64, i64) {
         let exp_min: i64 = -self.get_bias() + 1;
-        // The highest value is 0xFFFE, because 0xFFFF is used for signaling.
-        let exp_max: i64 = (1 << self.get_exponent_len()) - self.get_bias() - 2;
+        // For standard IEEE 754, the highest biased exponent (all-ones) is
+        // reserved for infinity/NaN. For no-infinity formats (e.g. OFP8
+        // E4M3), the all-ones exponent is a valid normal exponent.
+        let exp_max: i64 = if self.has_infinity {
+            (1 << self.get_exponent_len()) - self.get_bias() - 2
+        } else {
+            (1 << self.get_exponent_len()) - self.get_bias() - 1
+        };
         (exp_min, exp_max)
     }
 }
@@ -430,6 +456,10 @@ pub const FP64: Semantics = Semantics::new(11, 53, nte);
 pub const FP128: Semantics = Semantics::new(15, 113, nte);
 /// Predefined FP256 float with 19 exponent bits, and 236 mantissa bits.
 pub const FP256: Semantics = Semantics::new(19, 237, nte);
+/// OCP FP8 E4M3 (no infinity, NaN is only S.1111.111).
+pub const OFP8_E4M3: Semantics = Semantics::new_no_inf(4, 4, nte);
+/// OCP FP8 E5M2 (standard IEEE 754-like encoding).
+pub const OFP8_E5M2: Semantics = Semantics::new(5, 3, nte);
 
 /// Shift `val` by `bits`, and report the loss.
 pub(crate) fn shift_right_with_loss(
@@ -479,14 +509,30 @@ impl Float {
     /// and sign.
     fn overflow(&mut self, rm: RoundingMode) {
         let bounds = self.get_exp_bounds();
-        let inf = Self::inf(self.sem, self.sign);
-        let max = Self::from_parts(
-            self.sem,
-            self.sign,
-            bounds.1,
-            BigInt::all1s(self.get_mantissa_len()),
-        );
+        let max_mantissa = if self.sem.has_infinity {
+            BigInt::all1s(self.get_mantissa_len())
+        } else {
+            // In no-infinity formats, all-ones mantissa at max exponent is
+            // NaN, so max finite mantissa is all-ones minus one.
+            let mut m = BigInt::all1s(self.get_mantissa_len());
+            let _ = m.inplace_sub(&BigInt::one());
+            m
+        };
+        let max = Self::from_parts(self.sem, self.sign, bounds.1, max_mantissa);
 
+        if !self.sem.has_infinity {
+            // No infinity: rounding modes that would produce infinity
+            // produce NaN instead.
+            *self = match rm {
+                RoundingMode::Zero => max,
+                RoundingMode::Positive if self.sign => max,
+                RoundingMode::Negative if !self.sign => max,
+                _ => Self::nan(self.sem, self.sign),
+            };
+            return;
+        }
+
+        let inf = Self::inf(self.sem, self.sign);
         *self = match rm {
             RoundingMode::None => inf,
             RoundingMode::NearestTiesToEven => inf,
@@ -642,9 +688,26 @@ impl Float {
                 if self.exp < bounds.1 {
                     self.shift_significand_right(1);
                 } else {
-                    *self = Self::inf(self.sem, self.sign);
+                    if self.sem.has_infinity {
+                        *self = Self::inf(self.sem, self.sign);
+                    } else {
+                        *self = Self::nan(self.sem, self.sign);
+                    }
                     return Status { overflow: true, inexact: true, ..Default::default() };
                 }
+            }
+        }
+
+        // In no-infinity formats, the all-ones mantissa at max exponent
+        // is the NaN encoding. If rounding produced this pattern, treat
+        // it as overflow.
+        if !self.sem.has_infinity && self.exp == bounds.1 {
+            let ml = self.get_mantissa_len();
+            let all_ones = (1u64 << ml) - 1;
+            let mantissa_field = self.mantissa.as_u64() & all_ones;
+            if mantissa_field == all_ones {
+                self.overflow(rm);
+                return Status { overflow: true, inexact: true, ..Default::default() };
             }
         }
 

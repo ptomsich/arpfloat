@@ -135,7 +135,7 @@ pub use self::bigint::BigInt;
 pub use self::float::{Float, Status};
 pub use self::float::RoundingMode;
 pub use self::float::Semantics;
-pub use self::float::{BF16, FP128, FP16, FP256, FP32, FP64};
+pub use self::float::{BF16, FP128, FP16, FP256, FP32, FP64, OFP8_E4M3, OFP8_E5M2};
 
 // Conditionally include a module based on feature flag
 #[cfg(feature = "python")]
