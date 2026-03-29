@@ -692,10 +692,22 @@ fn test_e4m3_not_nan() {
 #[test]
 fn test_e4m3_overflow_to_nan() {
     use super::float::OFP8_E4M3;
-    // 500 > 448 (max finite) → NaN under RNE
+    // 500 > 448 (max finite) → NaN under all rounding modes.
+    // E4M3 has no infinity, so overflow always produces NaN.
     let big = Float::from_f64(500.0);
-    let e4m3 = big.cast_with_rm(OFP8_E4M3, RoundingMode::NearestTiesToEven);
-    assert!(e4m3.is_nan());
+    let modes = [
+        RoundingMode::NearestTiesToEven,
+        RoundingMode::NearestTiesToAway,
+        RoundingMode::Zero,
+        RoundingMode::Positive,
+        RoundingMode::Negative,
+    ];
+    for rm in modes {
+        let e4m3 = big.cast_with_rm(OFP8_E4M3, rm);
+        assert!(e4m3.is_nan(),
+            "E4M3 overflow must produce NaN under {:?}, got 0x{:02x}",
+            rm, e4m3.as_native_float());
+    }
 }
 
 #[test]
@@ -738,3 +750,4 @@ fn test_e5m2_standard() {
     let nan = Float::from_bits(OFP8_E5M2, 0x7F); // 0.11111.11
     assert!(nan.is_nan());
 }
+

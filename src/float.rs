@@ -521,14 +521,12 @@ impl Float {
         let max = Self::from_parts(self.sem, self.sign, bounds.1, max_mantissa);
 
         if !self.sem.has_infinity {
-            // No infinity: rounding modes that would produce infinity
-            // produce NaN instead.
-            *self = match rm {
-                RoundingMode::Zero => max,
-                RoundingMode::Positive if self.sign => max,
-                RoundingMode::Negative if !self.sign => max,
-                _ => Self::nan(self.sem, self.sign),
-            };
+            // No infinity: overflow always produces NaN. In standard IEEE
+            // 754, RTZ/RDN clamp to max finite because infinity exists
+            // "above" it. Without infinity, max finite (e.g. 448 in E4M3)
+            // is a valid representable value — not an overflow sentinel —
+            // so the only valid overflow result is NaN.
+            *self = Self::nan(self.sem, self.sign);
             return;
         }
 
