@@ -218,7 +218,7 @@ impl Float {
             self.get_exp() + scale,
             self.get_mantissa(),
         );
-        r.normalize(rm, LossFraction::ExactlyZero);
+        let _ = r.normalize(rm, LossFraction::ExactlyZero);
         r
     }
 

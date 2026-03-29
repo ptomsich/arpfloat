@@ -6,7 +6,7 @@ use crate::FP128;
 use super::bigint::BigInt;
 use super::bigint::LossFraction;
 use super::float::{self, Category};
-use super::float::{Float, RoundingMode, FP32, FP64};
+use super::float::{Float, RoundingMode, Status, FP32, FP64};
 use super::utils;
 use super::utils::mask;
 
@@ -22,7 +22,7 @@ impl Float {
     pub fn from_bigint(sem: Semantics, val: BigInt) -> Self {
         let mut a =
             Self::from_parts(sem, false, sem.get_mantissa_len() as i64, val);
-        a.normalize(sem.get_rounding_mode(), LossFraction::ExactlyZero);
+        let _ = a.normalize(sem.get_rounding_mode(), LossFraction::ExactlyZero);
         a
     }
 
@@ -194,6 +194,12 @@ impl Float {
 
     /// Cast to another float using the non-default rounding mode `rm`.
     pub fn cast_with_rm(&self, to: Semantics, rm: RoundingMode) -> Float {
+        self.cast_with_status(to, rm).0
+    }
+
+    /// Cast to another float using the rounding mode `rm`, returning the
+    /// result and IEEE 754 exception status flags.
+    pub fn cast_with_status(&self, to: Semantics, rm: RoundingMode) -> (Float, Status) {
         let mut loss = LossFraction::ExactlyZero;
         let exp_delta =
             self.get_mantissa_len() as i64 - to.get_mantissa_len() as i64;
@@ -213,12 +219,14 @@ impl Float {
             temp.get_category(),
         );
         // Don't normalize if this is a nop conversion.
-        if to.get_exponent_len() != self.get_exponent_len()
+        let status = if to.get_exponent_len() != self.get_exponent_len()
             || to.get_mantissa_len() != self.get_mantissa_len()
         {
-            x.normalize(rm, loss);
-        }
-        x
+            x.normalize(rm, loss)
+        } else {
+            Status::default()
+        };
+        (x, status)
     }
     /// Convert from one float format to another.
     pub fn cast(&self, to: Semantics) -> Float {
