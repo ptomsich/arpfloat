@@ -31,6 +31,35 @@ impl RoundingMode {
     }
 }
 
+/// IEEE 754 exception status flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub inexact: bool,
+    pub underflow: bool,
+    pub overflow: bool,
+    pub invalid: bool,
+    pub divide_by_zero: bool,
+}
+
+impl core::ops::BitOr for Status {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Status {
+            inexact: self.inexact || rhs.inexact,
+            underflow: self.underflow || rhs.underflow,
+            overflow: self.overflow || rhs.overflow,
+            invalid: self.invalid || rhs.invalid,
+            divide_by_zero: self.divide_by_zero || rhs.divide_by_zero,
+        }
+    }
+}
+
+impl core::ops::BitOrAssign for Status {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = *self | rhs;
+    }
+}
+
 /// Controls the semantics of a floating point number with:
 /// 'precision', that determines the number of bits, 'exponent' that controls
 /// the dynamic range of the number, and rounding mode that controls how
@@ -542,12 +571,13 @@ impl Float {
     /// Normalize the number by adjusting the exponent to the legal range, shift
     /// the mantissa to the msb, and round the number if bits are lost. This is
     /// based on Neil Booth' implementation in APFloat.
-    pub(crate) fn normalize(&mut self, rm: RoundingMode, loss: LossFraction) {
+    pub(crate) fn normalize(&mut self, rm: RoundingMode, loss: LossFraction) -> Status {
         if !self.is_normal() {
-            return;
+            return Status::default();
         }
         let mut loss = loss;
         let bounds = self.get_exp_bounds();
+        let mut is_underflow = false;
 
         let nmsb = self.mantissa.msb_index() as i64;
 
@@ -560,12 +590,13 @@ impl Float {
             if self.exp + exp_change > bounds.1 {
                 self.overflow(rm);
                 self.check_bounds();
-                return;
+                return Status { overflow: true, inexact: true, ..Default::default() };
             }
 
             // Handle underflowing low exponents. Don't allow to go below the
             // legal exponent range.
             if self.exp + exp_change < bounds.0 {
+                is_underflow = true;
                 exp_change = bounds.0 - self.exp;
             }
 
@@ -573,7 +604,7 @@ impl Float {
                 // Handle reducing the exponent.
                 debug_assert!(loss.is_exactly_zero(), "losing information");
                 self.shift_significand_left(-exp_change as u64);
-                return;
+                return Status::default();
             }
 
             if exp_change > 0 {
@@ -590,9 +621,9 @@ impl Float {
             // Canonicalize to zero.
             if self.mantissa.is_zero() {
                 *self = Self::zero(self.sem, self.sign);
-                return;
+                return Status::default();
             }
-            return;
+            return Status::default();
         }
 
         // Check if we need to round away from zero.
@@ -612,7 +643,7 @@ impl Float {
                     self.shift_significand_right(1);
                 } else {
                     *self = Self::inf(self.sem, self.sign);
-                    return;
+                    return Status { overflow: true, inexact: true, ..Default::default() };
                 }
             }
         }
@@ -621,6 +652,8 @@ impl Float {
         if self.mantissa.is_zero() {
             *self = Self::zero(self.sem, self.sign);
         }
+
+        Status { inexact: true, underflow: is_underflow, ..Default::default() }
     } // round.
 }
 
