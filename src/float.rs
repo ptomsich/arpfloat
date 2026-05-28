@@ -509,12 +509,18 @@ impl Float {
     /// and sign.
     fn overflow(&mut self, rm: RoundingMode) {
         let bounds = self.get_exp_bounds();
+        // The mantissa field stores the full `precision`-bit significand
+        // (implicit leading 1 made explicit), so the largest representable
+        // mantissa is `all1s(precision)`, not `all1s(precision - 1)`.  Using
+        // mantissa_len here drops the leading bit, producing a value of
+        // `0.111... × 2^max_exp` (half of max-normal) instead of
+        // `1.111... × 2^max_exp` (max-normal itself).
         let max_mantissa = if self.sem.has_infinity {
-            BigInt::all1s(self.get_mantissa_len())
+            BigInt::all1s(self.sem.get_precision())
         } else {
             // In no-infinity formats, all-ones mantissa at max exponent is
             // NaN, so max finite mantissa is all-ones minus one.
-            let mut m = BigInt::all1s(self.get_mantissa_len());
+            let mut m = BigInt::all1s(self.sem.get_precision());
             let _ = m.inplace_sub(&BigInt::one());
             m
         };

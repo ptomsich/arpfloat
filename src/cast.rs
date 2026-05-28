@@ -711,6 +711,53 @@ fn test_e4m3_overflow_to_nan() {
 }
 
 #[test]
+fn test_e5m2_overflow_per_ieee754() {
+    use super::float::OFP8_E5M2;
+    // E5M2 max-normal = 1.75 * 2^15 = 57344 (byte 0x7B = 0|11110|11).
+    //
+    // IEEE 754 §7.4 (overflow result on positive overflow):
+    //   - NearestTiesToEven / NearestTiesToAway / Positive  -> +inf
+    //   - Zero                                              -> +max-normal
+    //   - Negative (positive overflow case)                 -> +max-normal
+    //
+    // Regression: the overflow() helper used to build `max` with
+    // all1s(mantissa_len) instead of all1s(precision), producing a
+    // value of 0.111 * 2^max_exp (= 24576) instead of 1.111 * 2^max_exp
+    // (= 57344) for E5M2.
+    let big = Float::from_f64(100_000.0);
+    let cases = [
+        (RoundingMode::NearestTiesToEven,  f64::INFINITY),
+        (RoundingMode::NearestTiesToAway,  f64::INFINITY),
+        (RoundingMode::Positive,           f64::INFINITY),
+        (RoundingMode::Zero,               57344.0_f64),
+        (RoundingMode::Negative,           57344.0_f64),
+    ];
+    for (rm, expected) in cases {
+        let r = big.cast_with_rm(OFP8_E5M2, rm);
+        assert_eq!(r.as_f64(), expected,
+            "E5M2 positive overflow under {:?}: expected {}, got {}",
+            rm, expected, r.as_f64());
+    }
+
+    // Negative overflow: Zero and Positive both keep max-normal (negated);
+    // Negative goes to -inf; nearest modes go to -inf.
+    let big_neg = Float::from_f64(-100_000.0);
+    let cases_neg = [
+        (RoundingMode::NearestTiesToEven,  f64::NEG_INFINITY),
+        (RoundingMode::NearestTiesToAway,  f64::NEG_INFINITY),
+        (RoundingMode::Negative,           f64::NEG_INFINITY),
+        (RoundingMode::Zero,              -57344.0_f64),
+        (RoundingMode::Positive,          -57344.0_f64),
+    ];
+    for (rm, expected) in cases_neg {
+        let r = big_neg.cast_with_rm(OFP8_E5M2, rm);
+        assert_eq!(r.as_f64(), expected,
+            "E5M2 negative overflow under {:?}: expected {}, got {}",
+            rm, expected, r.as_f64());
+    }
+}
+
+#[test]
 fn test_e4m3_inf_to_nan() {
     use super::float::{FP32, OFP8_E4M3};
     let inf = Float::inf(FP32, false);
